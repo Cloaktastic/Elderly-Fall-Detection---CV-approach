@@ -8,11 +8,81 @@ class Conv(nn.Module):
     def __init__(self, c_in, c_out, k=3, s=1, p=1, g=1, act=True):
         super().__init__()
         self.conv = nn.Conv2d(c_in, c_out, k, s, p, groups=g, bias=False)
-        self.batchnorm = nn.BatchNorm2d(c_out, eps=0.001, momentum=0.03)
+        self.batchnorm = nn.BatchNorm2d(c_out)
         self.act = nn.SiLU(inplace=True) if act is True else nn.Identity()
     def forward(self, x):
         return self.act(self.batchnorm(self.conv(x)))
     
+
+class RGConv(nn.Module):
+    def __init__(self, c_in, c_out, k=1, s=1, r=2, act=True):
+        super().__init__()
+        c_intrinsic = int(c_out / r)
+        c_ghost = c_out - c_intrinsic
+
+        self.main_conv = nn.Sequential(
+            nn.Conv2d(c_in, c_intrinsic, k, s, k//2, bias=False),
+            nn.BatchNorm2d(c_intrinsic),
+            nn.ReLU(inplace=True) if act else nn.Identity()
+        )
+
+        self.cheap_conv = nn.Sequential(
+            nn.Conv2d(c_intrinsic, c_ghost, 3, 1, 1, groups=c_intrinsic, bias=False),
+            nn.BatchNorm2d(c_ghost),
+            nn.ReLU(inplace=True) if act else nn.Identity()
+        )
+
+    def forward(self, x):
+        x1 = self.main_conv(x)
+        x2 = self.cheap_conv(x1)
+        return torch.cat([x1, x2], dim=1)
+    
+
+class ChannelShuffle(nn.Module):
+    def __init__(self, groups):
+        super().__init__()
+        self.groups = groups
+
+    def forward(self, inputs):
+        b, c, h, w = inputs.size()
+        assert c % self.groups == 0 
+        
+        x = inputs.view(b, self.groups, c // self.groups, h, w)
+        x = x.transpose(1, 2).contiguous()
+
+        return x.view(b, c, h, w)
+
+class GSConv(nn.Module):
+    def __init__(self, c_in, c_out, k=3, s=1, p=1, act=True):
+        super().__init__()
+
+        m = c_out // 2
+        self.pw = nn.Sequential(
+            nn.Conv2d(c_in, m, 1, 1, 0, bias=False),
+            nn.BatchNorm2d(m),
+            nn.SiLU(inplace=True) if act else nn.Identity()
+        )
+
+        self.dw = nn.Sequential(
+            nn.Conv2d(m, m, k, s, p, groups=m, bias=False),
+            nn.BatchNorm2d(m),
+            nn.SiLU(inplace=True) if act else nn.Identity()
+        )
+
+        self.fuse = nn.Sequential(
+            nn.Conv2d(m * 2, c_out, 1, 1, 0, bias=False),
+            nn.BatchNorm2d(c_out),
+            nn.SiLU(inplace=True) if act else nn.Identity()
+        )
+        self.shuffle = ChannelShuffle(groups=2)
+
+    def forward(self, inputs):
+        a = self.pw(inputs)
+        b = self.dw(a)
+        y = torch.cat([a, b], dim=1)
+        y = self.shuffle(y)
+        return self.fuse(y)
+
 class Bottleneck(nn.Module):
     def __init__(self, c_in, c_out, shortcut=True):
         super().__init__()
@@ -27,6 +97,25 @@ class Bottleneck(nn.Module):
             x= x + x_in
         return x
     
+class CSRG(nn.Module):
+    def __init__(self, c_in, c_out, n_splits=2, r=2):
+        super().__init__()
+        assert c_in % n_splits == 0, "Input channels must be divisible by number of splits"
+        self.num_splits = n_splits
+        
+        self.m = nn.ModuleList([
+            RGConv(c_in // n_splits, c_out // n_splits,r=r)
+            for _ in range(n_splits) 
+        ])
+
+        self.fuse = nn.Conv2d(c_out, c_out, kernel_size=1, stride=1, padding=0, bias=False)
+
+    def forward(self, inputs):
+        splits = torch.chunk(inputs, self.num_splits, dim=1)
+        outputs = [m(s) for m, s in zip(self.m, splits)]
+        outputs = torch.cat(outputs, dim=1)
+        return self.fuse(outputs)
+
 class C2f(nn.Module):
     def __init__(self, c_in, c_out, n_bottleneck, shortcut=True):
         super().__init__()
@@ -55,6 +144,7 @@ class C2f(nn.Module):
 
         return out
 
+
 class SPPF(nn.Module):
     def __init__(self, c_in, c_out, k=5):
         super().__init__()
@@ -82,16 +172,16 @@ class Backbone(nn.Module):
         self.stem = Conv(c_in, 64, k=3, s=2, p=1)
 
         self.conv_1 = Conv(64, 128, k=3, s=2, p=1)
-        self.c2f_1 = C2f(128, 128, n_bottleneck=3, shortcut=shortcut)
+        self.CSRG_1 = CSRG(128, 128, n_splits=2)
 
         self.conv_2 = Conv(128, 256, k=3, s=2, p=1)
-        self.c2f_2 = C2f(256, 256, n_bottleneck=6, shortcut=shortcut)
+        self.CSRG_2 = CSRG(256, 256, n_splits=2)
 
         self.conv_3 = Conv(256, 512, k=3, s=2, p=1)
-        self.c2f_3 = C2f(512, 512, n_bottleneck=6, shortcut=shortcut)
+        self.CSRG_3 = CSRG(512, 512, n_splits=2)
 
         self.conv_4 = Conv(512, 512, k=3, s=2, p=1)
-        self.c2f_4 = C2f(512, 512, n_bottleneck=3, shortcut=shortcut)
+        self.CSRG_4 = CSRG(512, 512, n_splits=2)
 
         self.sppf = SPPF(512, 512)
 
@@ -99,21 +189,53 @@ class Backbone(nn.Module):
         x = self.stem(x)
 
         x = self.conv_1(x)
-        x = self.c2f_1(x)
+        x = self.CSRG_1(x)
 
         x = self.conv_2(x)
-        out_1 = self.c2f_2(x)
+        out_1 = self.CSRG_2(x)
 
         x = self.conv_3(out_1)
-        out_2 = self.c2f_3(x)
+        out_2 = self.CSRG_3(x)
 
         x = self.conv_4(out_2)
-        x = self.c2f_4(x)
+        x = self.CSRG_4(x)
 
         out_3 = self.sppf(x)
 
         return out_1, out_2, out_3
 
+class EMA:
+    def __init__(self, model, decay=0.9999, device= None):
+        self.ema = self._clone_model(model)
+        self.ema.eval()
+        self.decay = decay
+        self.device = device
+        if device:
+            self.ema.to(device)
+        
+    def _clone_model(self, model):
+        ema = type(model)()
+
+        ema.load_state_dict(model.state_dict(), strict=True)
+        for p in ema.parameters():
+            p.requires_grad_(False) 
+        return ema
+
+    @torch.no_grad()
+    def update(self, model):
+        d = self.decay
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            if v.dtype.is_floating_point:
+                v.mul_(d).add_(msd[k], alpha=1 - d)
+            else:
+                v.copy_(msd[k])
+    
+    def state_dict(self):
+        return self.ema.state_dict()
+    
+    def to(self, device):
+        self.ema.to(device)
 
 ### NECK ###
 
@@ -126,40 +248,45 @@ class upsample(nn.Module):
         return nn.functional.interpolate(x, scale_factor=self.scale_factor, mode=self.mode)
     
 
-
 class Neck(nn.Module):
     def __init__(self):
         super().__init__()
 
+        self.latcon1 = RGConv(256, 512, k=1, s=1)
+        self.latcon2 = RGConv(512, 256, k=1, s=1)
+
+        self.w_td1 = nn.Parameter(torch.tensor([1.0, 1.0]))
+        self.w_td2 = nn.Parameter(torch.tensor([1.0, 1.0]))
+
+        self.w_bu1 = nn.Parameter(torch.tensor([1.0, 1.0]))
+        self.w_bu2 = nn.Parameter(torch.tensor([1.0, 1.0]))
+
         self.upsample = upsample()
 
-        self.c2f_1 = C2f(1024, 512, n_bottleneck=3, shortcut=False)
-        self.c2f_2 = C2f(768, 256, n_bottleneck=3, shortcut=False)
-        self.c2f_3 = C2f(768, 512, n_bottleneck=3, shortcut=False)
-        self.c2f_4 = C2f(1024, 512, n_bottleneck=3, shortcut=False)
+        self.CSRG_1 = CSRG(512, 512, n_splits=2)
+        self.CSRG_2 = CSRG(512, 256, n_splits=2)
+        self.CSRG_3 = CSRG(256, 512, n_splits=2)
+        self.CSRG_4 = CSRG(512, 512, n_splits=2)
 
-        self.conv1 = Conv(256, 256, k=3, s=2, p=1)
-        self.conv2 = Conv(512, 512, k=3, s=2, p=1)
-
+        self.conv1 = RGConv(256, 256, k=3, s=2)
+        self.conv2 = RGConv(512, 512, k=3, s=2)
+    def _weighted_sum(self, tensors, weights, eps=1e-4):
+        w = torch.relu(weights)
+        w = w / (torch.sum(w) + eps)
+        return sum(w[i] * t for i, t in enumerate(tensors))
+    
     def forward(self, in_1, in_2, in_3):
-        res_1 = in_3
+        td2 = self._weighted_sum([in_2, self.upsample(in_3)], self.w_td2)
+        res_2 = self.CSRG_1(td2)
 
-        x = self.upsample(in_3)
-        x = torch.concat([x, in_2],dim=1)
-        
-        res_2 = self.c2f_1(x)
+        td1 = self._weighted_sum([self.latcon1(in_1), self.upsample(res_2)], self.w_td1)
+        out_1 = self.CSRG_2(td1)
 
-        x = self.upsample(res_2)
-        x = torch.concat([x, in_1], dim=1)
-        out_1 = self.c2f_2(x)
+        bu1 = self._weighted_sum([self.conv1(out_1), self.latcon2(res_2)], self.w_bu1)
+        out_2 = self.CSRG_3(bu1)
 
-        x = self.conv1(out_1)
-        x = torch.concat([x, res_2], dim=1)
-        out_2 = self.c2f_3(x)
-
-        x = self.conv2(out_2)
-        x = torch.concat([x, res_1], dim=1)
-        out_3 = self.c2f_4(x)
+        bu2 = self._weighted_sum([self.conv2(out_2), in_3], self.w_bu2)
+        out_3 = self.CSRG_4(bu2)
 
         return out_1, out_2, out_3
     
@@ -192,7 +319,7 @@ class Head(nn.Module):
         self.nc = n_class
         self.no=self.coords + self.nc
 
-        self.stride = torch.zeros(3)
+        self.stride = torch.tensor([8., 16., 32.])
 
         self.box = nn.ModuleList([
             nn.Sequential(
@@ -260,11 +387,13 @@ class Head(nn.Module):
         dtype, device = inputs[0].dtype, inputs[0].device
         for i, stride in enumerate(self.stride):
             _, _, h, w = inputs[i].shape
-            yv, xv = torch.meshgrid([torch.arange(h, device=device), torch.arange(w, device=device)], indexing='ij')
+            yv, xv = torch.meshgrid([torch.arange(h, device=device), 
+                                     torch.arange(w, device=device)], 
+                                     indexing='ij')
 
             grid = torch.stack((xv, yv), -1).view(-1, 2)
             anchor_tensor.append(grid)
-            stride_tensor.append(torch.full((h * w), stride, dtype=dtype, device=device))
+            stride_tensor.append(torch.full((h * w, 1), float(stride), dtype=dtype, device=device))
         
         return torch.cat(anchor_tensor), torch.cat(stride_tensor)
 
@@ -282,6 +411,12 @@ class YOLOv8_test(nn.Module):
         x = self.neck(x[0], x[1], x[2])
         return self.head(list(x))
     
-model = YOLOv8_test()
-print(f"{sum(p.numel() for p in model.parameters())/1e6} million parameters")
-print(model)
+
+
+
+
+###Testing###
+from torchsummary import summary
+
+model = Backbone()
+summary(model, (3, 640, 640))
