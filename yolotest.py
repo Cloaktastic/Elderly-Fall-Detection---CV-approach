@@ -1,5 +1,6 @@
 import math, os, random, cv2, numpy as np, torch
 import torch.nn as nn
+import torch.nn.functional as F
 from ultralytics import YOLO
 
 ### BACKBONE ###
@@ -12,7 +13,6 @@ class Conv(nn.Module):
         self.act = nn.SiLU(inplace=True) if act is True else nn.Identity()
     def forward(self, x):
         return self.act(self.batchnorm(self.conv(x)))
-    
 
 class RGConv(nn.Module):
     def __init__(self, c_in, c_out, k=1, s=1, r=2, act=True):
@@ -37,7 +37,6 @@ class RGConv(nn.Module):
         x2 = self.cheap_conv(x1)
         return torch.cat([x1, x2], dim=1)
     
-
 class ChannelShuffle(nn.Module):
     def __init__(self, groups):
         super().__init__()
@@ -157,7 +156,6 @@ class C2f(nn.Module):
 
         return out
 
-
 class SPPF(nn.Module):
     def __init__(self, c_in, c_out, k=5):
         super().__init__()
@@ -177,7 +175,6 @@ class SPPF(nn.Module):
 
         return self.cv2(torch.cat([x, y1, y2, y3], dim=1))
     
-
 class Backbone(nn.Module):
     def __init__(self, c_in=3, shortcut=True):
         super().__init__()
@@ -185,16 +182,24 @@ class Backbone(nn.Module):
         self.stem = Conv(c_in, 64, k=3, s=2, p=1)
 
         self.conv_1 = Conv(64, 128, k=3, s=2, p=1)
-        self.CSRG_1 = CSRG(128, 128, n_splits=2)
+        self.CSRG_1 = nn.Sequential(
+            *[CSRG(128, 128, n_splits=2) for _ in range(6)]
+        )
 
         self.conv_2 = Conv(128, 256, k=3, s=2, p=1)
-        self.CSRG_2 = CSRG(256, 256, n_splits=2)
+        self.CSRG_2 = nn.Sequential(
+            *[CSRG(256, 256, n_splits=2) for _ in range(12)]
+        )
 
         self.conv_3 = Conv(256, 512, k=3, s=2, p=1)
-        self.CSRG_3 = CSRG(512, 512, n_splits=2)
+        self.CSRG_3 = nn.Sequential(
+            *[CSRG(512, 512, n_splits=2) for _ in range(18)] 
+        )
 
         self.conv_4 = Conv(512, 512, k=3, s=2, p=1)
-        self.CSRG_4 = CSRG(512, 512, n_splits=2)
+        self.CSRG_4 = nn.Sequential(
+            *[CSRG(512, 512, n_splits=2) for _ in range(6)]
+        )
 
         self.sppf = SPPF(512, 512)
 
@@ -260,7 +265,6 @@ class upsample(nn.Module):
     def forward(self, x):
         return nn.functional.interpolate(x, scale_factor=self.scale_factor, mode=self.mode)
     
-
 class Neck(nn.Module):
     def __init__(self):
         super().__init__()
@@ -283,6 +287,7 @@ class Neck(nn.Module):
 
         self.conv1 = RGConv(256, 256, k=3, s=2)
         self.conv2 = RGConv(512, 512, k=3, s=2)
+
     def _weighted_sum(self, tensors, weights, eps=1e-4):
         w = torch.relu(weights)
         w = w / (torch.sum(w) + eps)
@@ -303,7 +308,6 @@ class Neck(nn.Module):
 
         return out_1, out_2, out_3
     
-
 ### HEAD ###
 
 class DFL(nn.Module):
@@ -410,9 +414,237 @@ class Head(nn.Module):
         
         return torch.cat(anchor_tensor), torch.cat(stride_tensor)
 
+###LOSS###
 
+def xywh2xyxy(x):
+    y = x.clone()
+    y[:, 0] = x[:, 0] - x[:, 2] / 2  
+    y[:, 1] = x[:, 1] - x[:, 3] / 2  
+    y[:, 2] = x[:, 0] + x[:, 2] / 2  
+    y[:, 3] = x[:, 1] + x[:, 3] / 2  
+    return y
 
-class YOLOv8_test(nn.Module):
+class InnerWIoU(nn.Module):
+    def __init__(self, gamma = 2.0, reduction = 'mean', eps=1e-7):
+        super().__init__()
+        self.gamma = gamma          #strength of the inner weight
+        self.reduction = reduction
+        self.eps = eps              #numerical stability
+
+    def forward(self, pred, target):
+        #convert to the correct format
+        pred = xywh2xyxy(pred)
+        target = xywh2xyxy(target)
+
+        #intersection rectangle
+        x1 = torch.max(pred[:, 0], target[:, 0])
+        y1 = torch.max(pred[:, 1], target[:, 1])            
+        x2 = torch.min(pred[:, 2], target[:, 2])
+        y2 = torch.min(pred[:, 3], target[:, 3])
+
+        #intersection width and height
+        inter_w = (x2 - x1).clamp(0)
+        inter_h = (y2 - y1).clamp(0)
+        inter_area = inter_w * inter_h
+
+        #Areas
+        pred_area = (pred[:, 2] - pred[:, 0]).clamp(0) * (pred[:, 3] - pred[:, 1]).clamp(0)
+        target_area = (target[:, 2] - target[:, 0]).clamp(0) * (target[:, 3] - target[:, 1]).clamp(0)
+        union_area = pred_area + target_area - inter_area + self.eps
+
+        #IoU
+        iou = inter_area / union_area
+
+        #center distance & squared distance
+        pred_x = (pred[:, 0] + pred[:, 2]) / 2
+        pred_y = (pred[:, 1] + pred[:, 3]) / 2
+        target_x = (target[:, 0] + target[:, 2]) / 2
+        target_y = (target[:, 1] + target[:, 3]) / 2
+        center_dist = (pred_x - target_x) ** 2 + (pred_y - target_y) ** 2 + self.eps
+
+        #enclosing box squared
+        enclose_x = torch.max(pred[:, 2], target[:, 2]) - torch.min(pred[:, 0], target[:, 0])
+        enclose_y = torch.max(pred[:, 3], target[:, 3]) - torch.min(pred[:, 1], target[:, 1])
+        enclose_diagonal = enclose_x ** 2 + enclose_y ** 2 + self.eps
+
+        # center distance normalized by enclosing box diagonal
+        diou = center_dist / enclose_diagonal
+
+        #aspect ratio penalty
+        pred_w, pred_h = (pred[:, 2], pred[:, 3])
+        target_w, target_h = (target[:, 2], target[:, 3])
+        v = (4 / (math.pi ** 2)) * (torch.atan(target_w / (target_h + self.eps)) - torch.atan(pred_w / pred_h)) ** 2
+
+        #alpha balances aspect ratio
+        with torch.no_grad():
+            alpha = v / (1 - iou + v + self.eps)
+        
+        #base CIoU loss
+        base = 1 - iou + diou + alpha * v
+
+        #inner weighting
+        weight = (iou * (1 - iou)) ** self.gamma
+        loss = weight * base
+
+        #reduction
+        if self.reduction == 'mean':
+            return loss.mean()
+        elif self.reduction == 'sum':
+            return loss.sum()
+        else:
+            return loss 
+
+def decode_dfl2bbox(dist_logits, anchors, strides, bins, img_size):
+    K = dist_logits.shape[0]  
+
+    #reshape into [K, 4, bins]  
+    dist = dist_logits.view(K, 4, bins)
+
+    #probability distribution of each side
+    prob = F.softmax(dist, dim=1)
+
+    #expected value of bins 
+    bin_index = torch.arange(bins, device=prob.device).float().view(1, 1, bins)
+    expected_d = (prob * bin_index).sum(dim=-1)
+
+    #convert distances from bins to pixels
+    d = expected_d * strides.view(K, 1)
+
+    #Anchor grid coords
+    ax, ay = anchors[:, 0], anchors[:, 1]
+    L, R, T, B = d.unbind(dim=1)
+
+    #xywh
+    x = (ax - L + ax + R) / 2
+    y = (ay - T + ay + B) / 2
+    w = (ax + R) - (ax - L)
+    h = (ay + B) - (ay - T)
+    boxes = torch.stack((x, y, w, h), dim=1)
+
+    #Normalize to [0, 1]
+    Wimg, Himg = img_size
+    boxes_norm = boxes.clone()
+    boxes_norm[:, 0] /= Wimg #x
+    boxes_norm[:, 1] /= Himg #y
+    boxes_norm[:, 2] /= Wimg #w
+    boxes_norm[:, 3] /= Himg #h
+    return boxes_norm
+
+class DFLLoss(nn.Module):
+    def __init__(self, bins, reduction='mean'):
+        super().__init__()
+        self.reduction = reduction
+        self.bins = bins
+
+    def _soft_targets(self, d):
+        #nearest lower bins index
+        l = d.floor().clamp(0, self.bins - 1)
+        #upper bins index
+        r = (l + 1).clamp(0, self.bins - 1)
+        #linear weights for left/right proximity
+        wl = (r - d).clamp(0, 1)
+        wr = (d - l).clamp(0, 1)
+        return l.long(), r.long(), wl, wr
+    
+    def forward(self, logits_4c, target_discts_bins):
+        K = logits_4c.shape[0]
+        bins = self.bins
+        sides = logits_4c.view(K, 4, bins)
+        loss_side = []
+
+        for i in range(4):
+            #log-softmax over bins 
+            logp = F.log_softmax(sides[:, i, :], dim=1)
+            l, r, wl, wr = self._soft_targets(target_discts_bins[:, i])
+            
+            #log-probability for 2 nearest bins
+            ll = logp[torch.arange(K), l]
+            rr = logp[torch.arange(K), r]
+
+            #soft 2-bins NLL
+            loss_side.append(-(wl * ll + wr * rr))
+
+        #average over 4 sides
+        loss = sum(loss_side) / 4
+        return loss.mean() if self.reduction == 'mean' else loss.sum() 
+
+class CalsLossIWIoU_DFL(nn.Module):
+    def __init__(self, head, num_class=80, box_w=1, dfl_w=1, cls_w=1):
+        super().__init__()
+        self.head = head
+        self.iwiou_loss = InnerWIoU()
+        self.dfl_loss = DFLLoss(bins=head.c)
+        self.cls_loss = nn.BCEWithLogitsLoss(reduction='mean')
+        self.box_w, self.dfl_w, self.cls_w = box_w, dfl_w, cls_w
+    def forward(self, head_outs, targets, matches, img_size):
+        device = head_outs[0].device
+        loss_box_list, loss_dfl_list, loss_cls_list = [], [], []
+
+        for lvl, x in enumerate(head_outs):
+            B, C, H, W = x.shape
+            box_ch, cls_ch = self.head.coords, self.head.nc
+
+            # Split concatenated channels back into distance logits and class logits
+            dist_logits = x[:, :box_ch, :, :]   # [B, 4*c, H, W]
+            cls_logits  = x[:, box_ch:, :, :]   # [B, nc, H, W]
+
+            # Flatten spatial dimensions to align with matcher indices
+            dist_flat = dist_logits.permute(0, 2, 3, 1).reshape(B, H * W, -1)  # [B, HW, 4*c]
+            cls_flat  = cls_logits.permute(0, 2, 3, 1).reshape(B, H * W, -1)   # [B, HW, nc]
+
+            # Build anchors/strides for this level (reuse Head's helper)
+            anchors, strides = self.head.make_anchors([x], self.head.stride[lvl:lvl+1])
+            anchors = anchors.to(device)                    # [HW, 2]
+            strides = strides.squeeze(1).to(device)         # [HW]
+
+            # Gather matched predictions using matcher output
+            m = matches[lvl]
+            bidx, pidx, gtidx = m["bidx"], m["pidx"], m["gtidx"]
+
+            dist_sel = dist_flat[bidx, pidx]                # [K, 4*c]
+            cls_sel  = cls_flat[bidx, pidx]                 # [K, nc]
+            anc_sel  = anchors[pidx]                        # [K, 2]
+            str_sel  = strides[pidx]                        # [K]
+
+            # Assemble GT boxes/labels per match
+            tgt_boxes = torch.stack([targets['boxes'][bi][gi] for bi, gi in zip(bidx.tolist(), gtidx.tolist())]).to(device)  # [K, 4]
+            tgt_labels = torch.tensor([targets['labels'][bi][gi] for bi, gi in zip(bidx.tolist(), gtidx.tolist())], device=device)  # [K]
+
+            # Decode DFL logits → normalized (x,y,w,h) boxes for IWIoU
+            pred_boxes = decode_dfl2bbox(dist_sel, anc_sel, str_sel, self.head.c, img_size)
+            loss_box_list.append(self.iwiou(pred_boxes, tgt_boxes))
+
+            # Build DFL soft targets: GT distances (L,R,T,B) relative to grid point, in bin units
+            gt_xyxy = xywh2xyxy(tgt_boxes)
+            Wimg, Himg = img_size
+            gx1, gy1, gx2, gy2 = gt_xyxy[:, 0] * Wimg, gt_xyxy[:, 1] * Himg, gt_xyxy[:, 2] * Wimg, gt_xyxy[:, 3] * Himg
+            ax, ay = anc_sel[:, 0], anc_sel[:, 1]
+            # Distances from anchor to GT box edges
+            L = (ax - gx1).clamp(min=0)
+            R = (gx2 - ax).clamp(min=0)
+            T = (ay - gy1).clamp(min=0)
+            B = (gy2 - ay).clamp(min=0)
+            # Convert pixel distances to "bin units" by dividing stride
+            d_gt_bins = torch.stack([L, R, T, B], dim=1) / str_sel.view(-1, 1)  # [K, 4]
+            loss_dfl_list.append(self.dfl(dist_sel, d_gt_bins))
+
+            # Classification one-hot targets and BCEWithLogits
+            target_cls = torch.zeros_like(cls_sel)
+            target_cls[torch.arange(cls_sel.shape[0]), tgt_labels] = 1.0
+            loss_cls_list.append(self.cls_loss(cls_sel, target_cls))
+
+        # Aggregate losses across levels (mean reduction)
+        L_box = torch.stack(loss_box_list).mean() if loss_box_list else torch.tensor(0.0, device=device)
+        L_dfl = torch.stack(loss_dfl_list).mean() if loss_dfl_list else torch.tensor(0.0, device=device)
+        L_cls = torch.stack(loss_cls_list).mean() if loss_cls_list else torch.tensor(0.0, device=device)
+
+        total = self.box_w * L_box + self.dfl_w * L_dfl + self.cls_w * L_cls
+        logs = {"box": L_box.item(), "dfl": L_dfl.item(), "cls": L_cls.item(), "total": total.item()}
+        return total, logs
+
+#######
+
+class YOLOlfd_test(nn.Module):
     def __init__(self):
         super().__init__()
         self.backbone = Backbone()
@@ -422,21 +654,27 @@ class YOLOv8_test(nn.Module):
     def forward(self, inputs):
         x = self.backbone(inputs)
         x = self.neck(x[0], x[1], x[2])
-        return self.head(list(x))
+        return x
     
 
 
 
 
 ###Testing###
-##params##
 from ultralytics import YOLO
-model_yolov8 = YOLO('yolov8l.pt').model
-model_yololfd = Backbone()
+from torchvision.datasets import CocoDetection
+from torchvision import transforms
 
 
-total_params = sum(p.numel() for p in model_yolov8.parameters())
-print(f"Total parameters v8 : {total_params/1e6:.2f}M")
 
-total_params = sum(p.numel() for p in model_yololfd.parameters())
-print(f"Total parameters lfd : {total_params/1e6:.2f}M")
+
+
+###params###
+# model_yolov8 = YOLO("yolov8l.pt")
+# model_yololfd = YOLOlfd_test()
+# total_params = sum(p.numel() for p in model_yolov8.parameters())
+# print(f"Total parameters v8 : {total_params/1e6:.2f}M")
+
+# total_params = sum(p.numel() for p in model_yololfd.parameters())
+# print(f"Total parameters lfd : {total_params/1e6:.2f}M")
+###
