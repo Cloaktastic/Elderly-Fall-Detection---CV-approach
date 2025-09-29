@@ -98,10 +98,11 @@ class Bottleneck(nn.Module):
         return x
     
 class CSRG(nn.Module):
-    def __init__(self, c_in, c_out, n_splits=2, r=2):
+    def __init__(self, c_in, c_out, n_splits=2, r=2, shortcut=True):
         super().__init__()
         assert c_in % n_splits == 0, "Input channels must be divisible by number of splits"
         self.num_splits = n_splits
+        self.shortcut = shortcut and (c_in == c_out)
         
         self.m = nn.ModuleList([
             RGConv(c_in // n_splits, c_out // n_splits,r=r)
@@ -110,11 +111,23 @@ class CSRG(nn.Module):
 
         self.fuse = nn.Conv2d(c_out, c_out, kernel_size=1, stride=1, padding=0, bias=False)
 
+        self.proj = None
+        if not self.shortcut:
+            self.proj = nn.Conv2d(c_in, c_out, kernel_size=1, stride=1, bias=False)
+
+
     def forward(self, inputs):
         splits = torch.chunk(inputs, self.num_splits, dim=1)
         outputs = [m(s) for m, s in zip(self.m, splits)]
         outputs = torch.cat(outputs, dim=1)
-        return self.fuse(outputs)
+        outputs = self.fuse(outputs)
+
+        if self.shortcut:
+            outputs = outputs + inputs
+        elif self.proj is not None:
+            outputs = outputs + self.proj(inputs)
+
+        return outputs
 
 class C2f(nn.Module):
     def __init__(self, c_in, c_out, n_bottleneck, shortcut=True):
@@ -416,7 +429,14 @@ class YOLOv8_test(nn.Module):
 
 
 ###Testing###
-from torchsummary import summary
+##params##
+from ultralytics import YOLO
+model_yolov8 = YOLO('yolov8l.pt').model
+model_yololfd = Backbone()
 
-model = Backbone()
-summary(model, (3, 640, 640))
+
+total_params = sum(p.numel() for p in model_yolov8.parameters())
+print(f"Total parameters v8 : {total_params/1e6:.2f}M")
+
+total_params = sum(p.numel() for p in model_yololfd.parameters())
+print(f"Total parameters lfd : {total_params/1e6:.2f}M")
