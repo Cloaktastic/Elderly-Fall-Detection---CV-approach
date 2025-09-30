@@ -1,4 +1,4 @@
-import math, os, random, cv2, numpy as np, torch
+import math, os, random, cv2, numpy as np, torch, copy
 import torch.nn as nn
 import torch.nn.functional as F
 from ultralytics import YOLO
@@ -52,10 +52,12 @@ class ChannelShuffle(nn.Module):
         return x.view(b, c, h, w)
 
 class GSConv(nn.Module):
-    def __init__(self, c_in, c_out, k=3, s=1, p=1, act=True):
+    def __init__(self, c_in, c_out, k=1, s=1, p=1, act=True):
         super().__init__()
 
         m = c_out // 2
+        assert c_out % 2 == 0 
+
         self.pw = nn.Sequential(
             nn.Conv2d(c_in, m, 1, 1, 0, bias=False),
             nn.BatchNorm2d(m),
@@ -73,6 +75,7 @@ class GSConv(nn.Module):
             nn.BatchNorm2d(c_out),
             nn.SiLU(inplace=True) if act else nn.Identity()
         )
+
         self.shuffle = ChannelShuffle(groups=2)
 
     def forward(self, inputs):
@@ -81,6 +84,20 @@ class GSConv(nn.Module):
         y = torch.cat([a, b], dim=1)
         y = self.shuffle(y)
         return self.fuse(y)
+
+class GBS(nn.Module):
+    def __init__(self, c_in, c_out, k=1, s=1, p=0):
+        super().__init__()
+        self.gsconv = GSConv(c_in, c_out, k, s, p, act=False)
+        self.bn = nn.BatchNorm2d(c_out)
+        self.act = nn.SiLU()
+    
+    def forward(self, x):
+        x = self.gsconv(x)
+        x = self.bn(x)
+        x = self.act(x)
+        return x
+    
 
 class Bottleneck(nn.Module):
     def __init__(self, c_in, c_out, shortcut=True):
@@ -224,20 +241,16 @@ class Backbone(nn.Module):
 
 class EMA:
     def __init__(self, model, decay=0.9999, device= None):
-        self.ema = self._clone_model(model)
-        self.ema.eval()
+        self.ema = copy.deepcopy(model).eval()
         self.decay = decay
         self.device = device
+
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+            
         if device:
             self.ema.to(device)
         
-    def _clone_model(self, model):
-        ema = type(model)()
-
-        ema.load_state_dict(model.state_dict(), strict=True)
-        for p in ema.parameters():
-            p.requires_grad_(False) 
-        return ema
 
     @torch.no_grad()
     def update(self, model):
@@ -249,10 +262,17 @@ class EMA:
             else:
                 v.copy_(msd[k])
     
+    def update_attr(self, model, include=(), exclude=('process_group', 'reducer')):
+        for k,v in model.__dict__.items():
+            if (len(include) and k not in include) or k.startswith('_') or k in exclude:
+                continue
+            setattr(self.ema, k, v)
+
     def state_dict(self):
         return self.ema.state_dict()
     
     def to(self, device):
+        self.device = device
         self.ema.to(device)
 
 ### NECK ###
@@ -280,10 +300,10 @@ class Neck(nn.Module):
 
         self.upsample = upsample()
 
-        self.CSRG_1 = CSRG(512, 512, n_splits=2)
-        self.CSRG_2 = CSRG(512, 256, n_splits=2)
-        self.CSRG_3 = CSRG(256, 512, n_splits=2)
-        self.CSRG_4 = CSRG(512, 512, n_splits=2)
+        self.GBS_1 = GBS(512, 512, 3, 1, 1)
+        self.GBS_2 = GBS(512, 256, 3, 1, 1)
+        self.GBS_3 = GBS(256, 512, 3, 1, 1)
+        self.GBS_4 = GBS(512, 512, 3, 1, 1)
 
         self.conv1 = RGConv(256, 256, k=3, s=2)
         self.conv2 = RGConv(512, 512, k=3, s=2)
@@ -295,16 +315,16 @@ class Neck(nn.Module):
     
     def forward(self, in_1, in_2, in_3):
         td2 = self._weighted_sum([in_2, self.upsample(in_3)], self.w_td2)
-        res_2 = self.CSRG_1(td2)
+        res_2 = self.GBS_1(td2)
 
         td1 = self._weighted_sum([self.latcon1(in_1), self.upsample(res_2)], self.w_td1)
-        out_1 = self.CSRG_2(td1)
+        out_1 = self.GBS_2(td1)
 
         bu1 = self._weighted_sum([self.conv1(out_1), self.latcon2(res_2)], self.w_bu1)
-        out_2 = self.CSRG_3(bu1)
+        out_2 = self.GBS_3(bu1)
 
         bu2 = self._weighted_sum([self.conv2(out_2), in_3], self.w_bu2)
-        out_3 = self.CSRG_4(bu2)
+        out_3 = self.GBS_4(bu2)
 
         return out_1, out_2, out_3
     
@@ -317,7 +337,8 @@ class DFL(nn.Module):
         self.conv = nn.Conv2d(c, 1, kernel_size=1, bias=False).requires_grad_(False)
         
         x = torch.arange(c, dtype=torch.float32).view(1, c, 1, 1)
-        self.conv.weight.data[:]= torch.nn.Parameter(x)
+        self.conv.weight.data.copy_(x)
+        self.conv.requires_grad_(False)
 
     
     def forward(self, x):
@@ -404,9 +425,8 @@ class Head(nn.Module):
         dtype, device = inputs[0].dtype, inputs[0].device
         for i, stride in enumerate(self.stride):
             _, _, h, w = inputs[i].shape
-            yv, xv = torch.meshgrid([torch.arange(h, device=device), 
-                                     torch.arange(w, device=device)], 
-                                     indexing='ij')
+            yv, xv = torch.meshgrid(torch.arange(h, device=device), 
+                                    torch.arange(w, device=device))
 
             grid = torch.stack((xv, yv), -1).view(-1, 2)
             anchor_tensor.append(grid)
@@ -415,125 +435,34 @@ class Head(nn.Module):
         return torch.cat(anchor_tensor), torch.cat(stride_tensor)
 
 ###LOSS##
-class IWIoULoss(nn.Module):
-    def __init__(self, scales=(0.8, 1.0, 1.2), alpha=1.5, delta=1.0, reduction='mean'):
-
-        super().__init__()
-        self.scales = scales
-        self.alpha = alpha
-        self.delta = delta
-        self.reduction = reduction
-        self.eps = 1e-7
-
-    # --- helper functions ---
-    def cxcywh_to_x1y1x2y2(self, box):
-        cx, cy, w, h = box.unbind(-1)
-        x1 = cx - 0.5 * w
-        y1 = cy - 0.5 * h
-        x2 = cx + 0.5 * w
-        y2 = cy + 0.5 * h
-        return torch.stack([x1, y1, x2, y2], dim=-1)
-
-    def pairwise_iou(self, pred, gt):
-        x1 = torch.max(pred[..., 0], gt[..., 0])
-        y1 = torch.max(pred[..., 1], gt[..., 1])
-        x2 = torch.min(pred[..., 2], gt[..., 2])
-        y2 = torch.min(pred[..., 3], gt[..., 3])
-
-        inter_w = (x2 - x1).clamp(min=0)
-        inter_h = (y2 - y1).clamp(min=0)
-        inter = inter_w * inter_h
-
-        area_p = (pred[..., 2] - pred[..., 0]).clamp(min=0) * \
-                 (pred[..., 3] - pred[..., 1]).clamp(min=0)
-        area_g = (gt[..., 2] - gt[..., 0]).clamp(min=0) * \
-                 (gt[..., 3] - gt[..., 1]).clamp(min=0)
-
-        union = (area_p + area_g - inter).clamp(min=self.eps)
-        return inter / union
-
-    def enclosing_wh(self, pred, gt):
-        x_min = torch.min(pred[..., 0], gt[..., 0])
-        y_min = torch.min(pred[..., 1], gt[..., 1])
-        x_max = torch.max(pred[..., 2], gt[..., 2])
-        y_max = torch.max(pred[..., 3], gt[..., 3])
-        Wg = (x_max - x_min).clamp(min=self.eps)
-        Hg = (y_max - y_min).clamp(min=self.eps)
-        return Wg, Hg
-
-    # --- main forward ---
-    def forward(self, pred_boxes, gt_boxes):
-        """
-        pred_boxes, gt_boxes: (N,4) tensors in (cx,cy,w,h)
-        """
-        assert pred_boxes.shape == gt_boxes.shape
-
-        p_x = self.cxcywh_to_x1y1x2y2(pred_boxes)
-        g_x = self.cxcywh_to_x1y1x2y2(gt_boxes)
-
-        # IoU and IoU loss
-        iou = self.pairwise_iou(p_x, g_x).clamp(0, 1)
-        L_iou = (1.0 - iou).clamp(0, 1)
-
-        # distance attention R
-        px_cx, px_cy, pw, ph = pred_boxes.unbind(-1)
-        gx_cx, gx_cy, gw, gh = gt_boxes.unbind(-1)
-        center_sq = (px_cx - gx_cx) ** 2 + (px_cy - gx_cy) ** 2
-        Wg, Hg = self.enclosing_wh(p_x, g_x)
-        denom = (Wg ** 2 + Hg ** 2).clamp(min=self.eps)
-        R_WIoU = torch.exp(- center_sq / denom)
-
-        # shape difference term
-        a = (pw - gw) / (gw + self.eps)
-        b = (ph - gh) / (gh + self.eps)
-        shape_term = torch.sqrt(a ** 2 + b ** 2 + self.eps)
-
-        # WIoU v1
-        L_wiou_v1 = R_WIoU * L_iou * shape_term
-
-        # dynamic gain (WIoU v3)
-        with torch.no_grad():
-            L_iou_star = torch.mean(L_iou)
-        beta = (L_iou_star / (L_iou + self.eps)).clamp(min=0.0)
-        r_denom = self.delta * (self.alpha ** (beta - self.delta))
-        r = beta / (r_denom + self.eps)
-        L_wiou_v3 = r * L_wiou_v1
-
-        # Inner-IoU
-        ious_inner = []
-        for s in self.scales:
-            pw_s = pw * float(s)
-            ph_s = ph * float(s)
-            pred_s = torch.stack([px_cx, px_cy, pw_s, ph_s], dim=-1)
-            pred_s_xy = self.cxcywh_to_x1y1x2y2(pred_s)
-            iou_s = self.pairwise_iou(pred_s_xy, g_x)
-            ious_inner.append(iou_s)
-        IoU_inner = torch.stack(ious_inner, dim=0).mean(dim=0).clamp(0, 1)
-
-        # final loss
-        L_final = L_wiou_v3 + iou - IoU_inner
-
-        if self.reduction == 'mean':
-            return L_final.mean()
-        elif self.reduction == 'sum':
-            return L_final.sum()
-        else:
-            return L_final
-
 
 
 class YOLOlfd_test(nn.Module):
-    def __init__(self):
+    def __init__(self, use_ema = True, ema_decay = 0.9999, device= None):
         super().__init__()
         self.backbone = Backbone()
         self.neck = Neck()
         self.head = Head()
 
+        ## EMA ##
+        self.use_ema = use_ema
+        self.ema = EMA(self, decay=ema_decay, device=device) if use_ema else None
+    
     def forward(self, inputs):
         x = self.backbone(inputs)
         x = self.neck(x[0], x[1], x[2])
         return x
-    
+
+    ## EMA ##
+    def update_ema(self):
+        if self.use_ema and self.ema is not None:
+            self.ema.update(self)
+        
+    def ema_model(self):
+        if self.use_ema and self.ema is not None:
+            return self.ema.ema 
+        return self 
+
 
 
 ###Testing###
@@ -543,14 +472,14 @@ from torchvision import transforms
 
 
 ### Param check
-# model_yolov8 = YOLO("yolov8l.pt")
-# model_yololfd = YOLOlfd_test()
-# total_params = sum(p.numel() for p in model_yolov8.parameters())
-# print(f"Total parameters v8 : {total_params/1e6:.2f}M")
+model_yolov8 = YOLO("yolov8l.pt")
+model_yololfd = YOLOlfd_test()
+total_params = sum(p.numel() for p in model_yolov8.parameters())
+print(f"Total parameters v8 : {total_params/1e6:.2f}M")
 
-# total_params = sum(p.numel() for p in model_yololfd.parameters())
-# print(f"Total parameters lfd : {total_params/1e6:.2f}M")
-##
+total_params = sum(p.numel() for p in model_yololfd.parameters())
+print(f"Total parameters lfd : {total_params/1e6:.2f}M")
+#
 
 
 ### Loss test
