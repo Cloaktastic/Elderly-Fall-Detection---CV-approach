@@ -14,29 +14,234 @@ class Conv(nn.Module):
     def forward(self, x):
         return self.act(self.batchnorm(self.conv(x)))
 
-class RGConv(nn.Module):
-    def __init__(self, c_in, c_out, k=1, s=1, r=2, act=True):
+class GhostConv(nn.Module):
+    def __init__(self, c_in, c_out, activation = True):
         super().__init__()
-        c_intrinsic = int(c_out / r)
-        c_ghost = c_out - c_intrinsic
-
-        self.main_conv = nn.Sequential(
-            nn.Conv2d(c_in, c_intrinsic, k, s, k//2, bias=False),
-            nn.BatchNorm2d(c_intrinsic),
-            nn.ReLU(inplace=True) if act else nn.Identity()
+        self.c_mid = c_out // 2
+        if self.c_mid < 1:
+            self.c_mid = 1
+        
+        self.conv1 = nn.Sequential(
+            nn.Conv2d(c_in, self.c_mid, kernel_size= 1, stride= 1, bias=False),
+            nn.BatchNorm2d(self.c_mid)
         )
 
-        self.cheap_conv = nn.Sequential(
-            nn.Conv2d(c_intrinsic, c_ghost, 3, 1, 1, groups=c_intrinsic, bias=False),
-            nn.BatchNorm2d(c_ghost),
-            nn.ReLU(inplace=True) if act else nn.Identity()
+        self.conv2 = nn.Sequential(
+            nn.Conv2d(self.c_mid, c_out - self.c_mid, kernel_size= 1, stride= 1, padding= 0, groups=self.c_mid, bias=False),
+            nn.BatchNorm2d(c_out - self.c_mid),
         )
+        
+        self.act = nn.ReLU(inplace=True) if activation else nn.Identity()
+        self.c_out = c_out
 
     def forward(self, x):
-        x1 = self.main_conv(x)
-        x2 = self.cheap_conv(x1)
-        return torch.cat([x1, x2], dim=1)
+        x_main = self.conv1(x)
+        x_main = self.act(x_main)
+
+        x_ghost = self.conv2(x_main)
+        x_ghost = self.act(x_ghost)
+
+        out = torch.cat([x_main, x_ghost], dim= 1)
+
+        if out.shape[1] > self.c_out:
+            out = out[:, : self.c_out, :, :]
+
+        return out 
+
+class RGModule(nn.Module):
+    def __init__(self, c_in, c_out,
+                silu = True, 
+                deploy = False, 
+                reparam_bn = True, 
+                reparam_identity = False
+    ):
+        super().__init__()
+        self.deploy = deploy
+
+        self.main = nn.Sequential(
+            nn.Conv2d(c_in, c_out, 1, 1, 0, bias=False),
+            nn.BatchNorm2d(c_out),
+            nn.ReLU(inplace=True) if silu else nn.Sequential()
+        )
+        
+        #reparameterization
+        c_fusion, bn_fusion = [], []
+        if not deploy and reparam_bn:
+            c_fusion.append(nn.Identity())
+            bn_fusion.append(nn.BatchNorm2d(c_out))
+        if not deploy and reparam_identity:
+            c_fusion.append(nn.Identity())
+            bn_fusion.append(nn.Identity())
+
+        self.c_fusion = nn.Sequential(*c_fusion)
+        self.bn_fusion = nn.Sequential(*bn_fusion)
+
+        self.cheap = nn.Sequential(
+            nn.Conv2d(c_out, c_out, 3, 1, 1, groups=c_out, bias=deploy),
+            nn.BatchNorm2d(c_out) if not deploy else nn.Sequential(),
+        )
+
+        if deploy:
+            self.cheap = self.cheap[0]
+
+        self.silu = nn.SiLU(inplace=True) if silu else nn.Sequential()
+
+    def forward(self, x):
+        x1 = self.main(x)
+        x2 = self.cheap(x1)
+        for conv, bn in zip(self.c_fusion, self.bn_fusion):
+            x2 = x2 + bn(conv(x1))
+        out = self.silu(x2)
+
+        return out
+
+    def get_equivalent_kernel_bias(self):
+        kernel, bias = self._fuse_bn_tensor(self.cheap[0], self.cheap[1])
+        for conv, bn in zip(self.fusion_conv, self.fusion_bn):
+            kernel, bias = self._fuse_bn_tensor(conv, bn, kernel3x3.shape[0], kernel3x3.device)
+            kernel3x3 += self._pad_1x1_to_3x3_tensor(kernel)
+            bias3x3 += bias
+        return kernel3x3, bias3x3
     
+    @staticmethod
+    def _pad_1x1_to_3x3_tensor(kernel1x1):
+        if kernel1x1 is None:
+            return 0
+        else:
+            return torch.nn.functional.pad(kernel1x1, [1, 1, 1, 1])
+
+    @staticmethod
+    def _fuse_bn_tensor(conv, bn, in_channels=None, device=None):
+        in_channels = in_channels if in_channels else bn.running_mean.shape[0]
+        device = device if device else bn.weight.device
+        if isinstance(conv, nn.Conv2d):
+            kernel = conv.weight
+            assert conv.bias is None
+        else:
+            assert isinstance(conv, nn.Identity)
+            kernel_value = np.zeros((in_channels, 1, 1, 1), dtype=np.float32)
+            for i in range(in_channels):
+                kernel_value[i, 0, 0, 0] = 1
+            kernel = torch.from_numpy(kernel_value).to(device)
+
+        if isinstance(bn, nn.BatchNorm2d):
+            running_mean = bn.running_mean
+            running_var = bn.running_var
+            gamma = bn.weight
+            beta = bn.bias
+            eps = bn.eps
+            std = (running_var + eps).sqrt()
+            t = (gamma / std).reshape(-1, 1, 1, 1)
+            return kernel * t, beta - running_mean * gamma / std
+        assert isinstance(bn, nn.Identity)
+        return kernel, torch.zeros(in_channels).to(kernel.device)
+    
+class RepGhostBottleneck(nn.Module):
+    def __init__(self, c_in, c_mid, c_out,
+        dw_kernel_size=3,
+        stride=1,
+        shortcut=True,
+        reparam=True,
+        reparam_bn=True,
+        reparam_identity=False,
+        deploy=False,
+    ):
+        super(RepGhostBottleneck, self).__init__()
+        self.stride = stride
+        self.enable_shortcut = shortcut
+        self.c_in = c_in
+        self.c_out = c_out
+
+        # Point-wise expansion
+        self.ghost1 = RGModule(
+            c_in,
+            c_mid,
+            relu=True,
+            reparam_bn=reparam and reparam_bn,
+            reparam_identity=reparam and reparam_identity,
+            deploy=deploy,
+        )
+
+        # Depth-wise convolution
+        if self.stride > 1:
+            self.conv_dw = nn.Conv2d(c_mid, c_mid, dw_kernel_size,
+                stride=stride,
+                padding=(dw_kernel_size - 1) // 2,
+                groups=c_mid,
+                bias=False,
+            )
+            self.bn_dw = nn.BatchNorm2d(c_mid)
+
+
+        # Point-wise linear projection
+        self.ghost2 = RGModule(c_mid, c_out,
+            relu=False,
+            reparam_bn=reparam and reparam_bn,
+            reparam_identity=reparam and reparam_identity,
+            deploy=deploy,
+        )
+
+        # shortcut
+        if c_in == c_out and self.stride == 1:
+            self.shortcut = nn.Sequential()
+        else:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(c_in, c_in, dw_kernel_size,
+                    stride=stride,
+                    padding=(dw_kernel_size - 1) // 2,
+                    groups=c_in,
+                    bias=False,
+                ),
+                nn.BatchNorm2d(c_in),
+                nn.Conv2d(c_in, c_out, 1, 
+                    stride=1,
+                    padding=0, 
+                    bias=False,
+                ),
+                nn.BatchNorm2d(c_out),
+            )
+
+    def forward(self, x):
+        residual = x
+        split = x.shape[1] // 2
+        x1, x2 = x[:, :split, :, :], x[:, split:, :, :]
+        # 1st repghost bottleneck
+        x1 = self.ghost1(x1)
+
+        # Depth-wise convolution
+        if self.stride > 1:
+            x = self.conv_dw(x1)
+            x = self.bn_dw(x)
+        else:
+            x = x1
+
+
+        x = torch.cat((x1, x2), dim=1)
+
+        # 2nd repghost bottleneck
+        x = self.ghost2(x)
+        if not self.enable_shortcut and self.c_in == self.c_out and self.stride == 1:
+            return x
+        
+        return x + self.shortcut(residual)
+
+class CSRG(nn.Module):
+    def __init__(self, c_in, c_out, n=1, shortcut= True):
+        super().__init__()
+        c_ = int(c_in // 2)
+        self.cv1 = GhostConv(c_in, c_, 1, 1)
+        self.cv2 = GhostConv(c_in, c_, 1, 1)
+        self.cv3 = GhostConv(c_ * 2, c_out, 1)
+        self.bottleneck = nn.Sequential(*(RepGhostBottleneck(c_, c_ * 2, c_, shortcut) for _ in range(n)))
+                
+    def forward(self, x):
+        x1 = self.cv1(x)
+        x1 = self.m(x1)
+        x2 = self.cv2(x)
+        out = self.cv3(torch.cat(x1, x2, dim=1))
+
+        return out
+ 
 class ChannelShuffle(nn.Module):
     def __init__(self, groups):
         super().__init__()
@@ -113,38 +318,6 @@ class Bottleneck(nn.Module):
             x= x + x_in
         return x
     
-class CSRG(nn.Module):
-    def __init__(self, c_in, c_out, n_splits=2, r=2, shortcut=True):
-        super().__init__()
-        assert c_in % n_splits == 0, "Input channels must be divisible by number of splits"
-        self.num_splits = n_splits
-        self.shortcut = shortcut and (c_in == c_out)
-        
-        self.m = nn.ModuleList([
-            RGConv(c_in // n_splits, c_out // n_splits,r=r)
-            for _ in range(n_splits) 
-        ])
-
-        self.fuse = nn.Conv2d(c_out, c_out, kernel_size=1, stride=1, padding=0, bias=False)
-
-        self.proj = None
-        if not self.shortcut:
-            self.proj = nn.Conv2d(c_in, c_out, kernel_size=1, stride=1, bias=False)
-
-
-    def forward(self, inputs):
-        splits = torch.chunk(inputs, self.num_splits, dim=1)
-        outputs = [m(s) for m, s in zip(self.m, splits)]
-        outputs = torch.cat(outputs, dim=1)
-        outputs = self.fuse(outputs)
-
-        if self.shortcut:
-            outputs = outputs + inputs
-        elif self.proj is not None:
-            outputs = outputs + self.proj(inputs)
-
-        return outputs
-
 class C2f(nn.Module):
     def __init__(self, c_in, c_out, n_bottleneck, shortcut=True):
         super().__init__()
@@ -199,24 +372,16 @@ class Backbone(nn.Module):
         self.stem = Conv(c_in, 64, k=3, s=2, p=1)
 
         self.conv_1 = Conv(64, 128, k=3, s=2, p=1)
-        self.CSRG_1 = nn.Sequential(
-            *[CSRG(128, 128, n_splits=2) for _ in range(6)]
-        )
+        self.CSRG_1 = CSRG(128, 128, n=6, shortcut=shortcut)
 
         self.conv_2 = Conv(128, 256, k=3, s=2, p=1)
-        self.CSRG_2 = nn.Sequential(
-            *[CSRG(256, 256, n_splits=2) for _ in range(12)]
-        )
+        self.CSRG_2 = CSRG(256, 256, n=12, shortcut=shortcut)
 
         self.conv_3 = Conv(256, 512, k=3, s=2, p=1)
-        self.CSRG_3 = nn.Sequential(
-            *[CSRG(512, 512, n_splits=2) for _ in range(18)] 
-        )
+        self.CSRG_3 = CSRG(512, 512, n=18, shortcut=shortcut)
 
         self.conv_4 = Conv(512, 512, k=3, s=2, p=1)
-        self.CSRG_4 = nn.Sequential(
-            *[CSRG(512, 512, n_splits=2) for _ in range(6)]
-        )
+        self.CSRG_4 = CSRG(512, 512, n=6, shortcut=shortcut)
 
         self.sppf = SPPF(512, 512)
 
