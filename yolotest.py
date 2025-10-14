@@ -15,20 +15,21 @@ class Conv(nn.Module):
         return self.act(self.batchnorm(self.conv(x)))
 
 class GhostConv(nn.Module):
-    def __init__(self, c_in, c_out, activation = True):
+    def __init__(self, c_in, c_out, kernel_size=1, dw_size=3, stride=1,
+                activation = True):
         super().__init__()
         self.c_mid = c_out // 2
         if self.c_mid < 1:
             self.c_mid = 1
         
         self.conv1 = nn.Sequential(
-            nn.Conv2d(c_in, self.c_mid, kernel_size= 1, stride= 1, bias=False),
+            nn.Conv2d(c_in, self.c_mid, kernel_size, stride, kernel_size//2, bias=False),
             nn.BatchNorm2d(self.c_mid)
         )
 
         self.conv2 = nn.Sequential(
-            nn.Conv2d(self.c_mid, c_out - self.c_mid, kernel_size= 1, stride= 1, padding= 0, groups=self.c_mid, bias=False),
-            nn.BatchNorm2d(c_out - self.c_mid),
+            nn.Conv2d(self.c_mid, self.c_mid, dw_size, 1, dw_size//2, groups=self.c_mid, bias=False),
+            nn.BatchNorm2d(self.c_mid),
         )
         
         self.act = nn.ReLU(inplace=True) if activation else nn.Identity()
@@ -44,7 +45,7 @@ class GhostConv(nn.Module):
         out = torch.cat([x_main, x_ghost], dim= 1)
 
         if out.shape[1] > self.c_out:
-            out = out[:, : self.c_out, :, :]
+            out = out[:, :self.c_out, :, :]
 
         return out 
 
@@ -454,8 +455,8 @@ class Neck(nn.Module):
     def __init__(self):
         super().__init__()
 
-        self.latcon1 = RGConv(256, 512, k=1, s=1)
-        self.latcon2 = RGConv(512, 256, k=1, s=1)
+        self.latcon1 = Conv(256, 512, k=1, s=1)
+        self.latcon2 = Conv(512, 256, k=1, s=1)
 
         self.w_td1 = nn.Parameter(torch.tensor([1.0, 1.0]))
         self.w_td2 = nn.Parameter(torch.tensor([1.0, 1.0]))
@@ -470,8 +471,8 @@ class Neck(nn.Module):
         self.GBS_3 = GBS(256, 512, 3, 1, 1)
         self.GBS_4 = GBS(512, 512, 3, 1, 1)
 
-        self.conv1 = RGConv(256, 256, k=3, s=2)
-        self.conv2 = RGConv(512, 512, k=3, s=2)
+        self.conv1 = Conv(256, 256, k=3, s=2)
+        self.conv2 = Conv(512, 512, k=3, s=2)
 
     def _weighted_sum(self, tensors, weights, eps=1e-4):
         w = torch.relu(weights)
