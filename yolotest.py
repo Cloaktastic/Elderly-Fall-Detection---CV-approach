@@ -157,7 +157,7 @@ class RepGhostBottleneck(nn.Module):
         self.ghost1 = RGModule(
             c_in,
             c_mid,
-            relu=True,
+            silu=True,
             reparam_bn=reparam and reparam_bn,
             reparam_identity=reparam and reparam_identity,
             deploy=deploy,
@@ -176,7 +176,7 @@ class RepGhostBottleneck(nn.Module):
 
         # Point-wise linear projection
         self.ghost2 = RGModule(c_mid, c_out,
-            relu=False,
+            silu=False,
             reparam_bn=reparam and reparam_bn,
             reparam_identity=reparam and reparam_identity,
             deploy=deploy,
@@ -638,14 +638,14 @@ from torchvision import transforms
 
 
 ### Param check
-model_yolov8 = YOLO("yolov8l.pt")
-model_yololfd = YOLOlfd_test()
-total_params = sum(p.numel() for p in model_yolov8.parameters())
-print(f"Total parameters v8 : {total_params/1e6:.2f}M")
+# model_yolov8 = YOLO("yolov8l.pt")
+# model_yololfd = YOLOlfd_test()
+# total_params = sum(p.numel() for p in model_yolov8.parameters())
+# print(f"Total parameters v8 : {total_params/1e6:.2f}M")
 
-total_params = sum(p.numel() for p in model_yololfd.parameters())
-print(f"Total parameters lfd : {total_params/1e6:.2f}M")
-#
+# total_params = sum(p.numel() for p in model_yololfd.parameters())
+# print(f"Total parameters lfd : {total_params/1e6:.2f}M")
+# #
 
 
 ### Loss test
