@@ -3,15 +3,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # Hàm GSConv đơn giản thay thế Conv2d để giảm chi phí tính toán
-class GSConv(nn.Module):
-    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=1, groups=4):
-        super().__init__()
-        self.group_conv = nn.Conv2d(in_channels, out_channels, kernel_size, stride, padding, groups=groups)
-        self.pointwise_conv = nn.Conv2d(out_channels, out_channels, kernel_size=1)
-    def forward(self, x):
-        x = self.group_conv(x)
-        x = self.pointwise_conv(x)
-        return x
+# class GSConv(nn.Module):
+#     def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=1, groups=4):
+#         super().__init__()
+#         self.group_conv = nn.Conv2d(in_channels, out_channels, kernel_size, stride, padding, groups=groups)
+#         self.pointwise_conv = nn.Conv2d(out_channels, out_channels, kernel_size=1)
+#     def forward(self, x):
+#         x = self.group_conv(x)
+#         x = self.pointwise_conv(x)
+#         return x
+
+from yolotest import GBS
 
 # Module hợp nhất đặc trưng có trọng số học được
 class WeightedFusion(nn.Module):
@@ -40,11 +42,12 @@ class WFPN(nn.Module):
         self.wfuse_p5 = WeightedFusion(3)  # Kết hợp 3 nguồn cho P5
         
         # GSConv giúp xử lý đặc trưng sau fusion, giảm tính toán
-        self.gsconv_p3 = GSConv(256, 256)
-        self.gsconv_p4 = GSConv(256, 256)
-        self.gsconv_p5 = GSConv(256, 256)
+        self.gsconv_p3 = GBS(256, 256)
+        self.gsconv_p4 = GBS(256, 256)
+        self.gsconv_p5 = GBS(256, 256)
 
-    def forward(self, C3, C4, C5):
+    def forward(self, input):
+        C3, C4, C5 = input
         # Chuẩn hóa kênh
         c3 = self.conv_c3(C3)  # Ví dụ kích thước 80x80
         c4 = self.conv_c4(C4)  # 40x40
