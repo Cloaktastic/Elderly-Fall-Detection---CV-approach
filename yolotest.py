@@ -525,42 +525,27 @@ class Head(nn.Module):
 
         self.box = nn.ModuleList([
             nn.Sequential(
-            Conv(256, self.coords, k=3, s=1, p=1),
-            Conv(self.coords, self.coords, k=3, s=1, p=1),
-            nn.Conv2d(self.coords, self.coords, kernel_size=1, stride=1)
-            ),
-            nn.Sequential(
-            Conv(256, self.coords, k=3, s=1, p=1),
-            Conv(self.coords, self.coords, k=3, s=1, p=1),
-            nn.Conv2d(self.coords, self.coords, kernel_size=1, stride=1)
-            ),
-            nn.Sequential(
-            Conv(256, self.coords, k=3, s=1, p=1),
-            Conv(self.coords, self.coords, k=3, s=1, p=1),
-            nn.Conv2d(self.coords, self.coords, kernel_size=1, stride=1)
-            )
+                Conv(256, self.coords, k=3, s=1, p=1),
+                Conv(self.coords, self.coords, k=3, s=1, p=1),
+                nn.Conv2d(self.coords, self.coords, kernel_size=1, stride=1)
+            ) for _ in range(3)
         ])
 
         self.cls = nn.ModuleList([
             nn.Sequential(
-            Conv(256, self.nc, k=3, s=1, p=1),
-            Conv(self.nc, self.nc, k=3, s=1, p=1),
-            nn.Conv2d(self.nc, self.nc, kernel_size=1, stride=1)
-            ),
-            nn.Sequential(
-            Conv(256, self.nc, k=3, s=1, p=1),
-            Conv(self.nc, self.nc, k=3, s=1, p=1),
-            nn.Conv2d(self.nc, self.nc, kernel_size=1, stride=1)
-            ),
-            nn.Sequential(
-            Conv(256, self.nc, k=3, s=1, p=1),
-            Conv(self.nc, self.nc, k=3, s=1, p=1),
-            nn.Conv2d(self.nc, self.nc, kernel_size=1, stride=1)
-            )
+                Conv(256, 256, k=3, s=1, p=1),
+                nn.Conv2d(256, self.nc, kernel_size=1)
+            ) for _ in range(3)
         ])
 
-        self.dfl = DFL()
 
+        self.dfl = DFL()
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d) and m.out_channels == self.nc:
+                nn.init.normal_(m.weight, mean=0.0, std=0.01)
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, -2.0)
+                    
     def forward(self, inputs):
         inputs = list(inputs)
         for i in range(len(self.box)):
@@ -603,73 +588,98 @@ class Head(nn.Module):
 ###LOSS##
 def decode_head_outputs_as_xywh(head_outputs, head_module):
     """
-    head_outputs: list of 3 tensors (train-mode outputs) each shape (B, no, H, W)
-    head_module: the Head() instance from yolotest.py (has .c, .nc, .dfl and .stride)
+    Compatible decoder for both:
+      - training outputs: head_outputs is list/tuple of 3 tensors (B, no, H, W)
+      - eval outputs: head_outputs is a single decoded tensor (B, 4+nc, N)
     Returns:
-      - boxes_xywh_per_image: list length B of tensors [N,4] (cx,cy,w,h) in pixel units
-      - cls_scores_per_image: list length B of tensors [N, nc] (sigmoid scores)
-      - strides: tensor [N,1] (stride per cell)
+      - boxes_per_image: list length B of tensors [N,4] (cx,cy,w,h) in pixel units
+      - cls_per_image: list length B of tensors [N, nc] (scores, already sigmoided if from eval)
+      - strides: tensor [N] if available (for training/raw outputs), otherwise None
     """
-    B = head_outputs[0].shape[0]
-    no = head_outputs[0].shape[1]
-    device = head_outputs[0].device
+
+    # basic params
     c = head_module.c
     nc = head_module.nc
-    stride_tensor = head_module.stride.to(device)
 
-    # flatten per-scale and concat
-    x = torch.cat([o.view(B, no, -1) for o in head_outputs], dim=2)  # (B, no, total_cells)
-    # split into box (4*c) and cls (nc)
-    box_raw, cls_raw = x.split(split_size=(4 * c, nc), dim=1)  # shapes (B,4c,N), (B,nc,N)
+    # --- Case A: eval-style already-decoded tensor (B, 4+nc, N) ---
+    if isinstance(head_outputs, torch.Tensor):
+        x = head_outputs
+        B = x.shape[0]
+        # if channel count equals 4+nc, treat as already-decoded
+        if x.ndim == 3 and x.shape[1] == 4 + nc:
+            # box_raw: (B,4,N), cls_raw: (B,nc,N)
+            box_raw = x[:, :4, :]
+            cls_raw = x[:, 4:, :]
 
-    # DFL conversion: produces (B,4,N)
-    # head_module.dfl expects input [B, 4*c, N] and returns (B,4,N)
-    dfl_out = head_module.dfl(box_raw)  # returns (B,4,N)
-    a, b = dfl_out.chunk(2, 1)  # each (B,2,N)
-    # anchors and strides for all cells
-    anchors, strides = head_module.make_anchors(head_outputs, head_module.stride)
-    # anchors: (total_cells,2) -> (1, total_cells, 2) after unsqueeze below
-    anchors = anchors.to(device)
-    strides = strides.to(device)
+            # permute to (B, N, 4) and (B, N, nc)
+            boxes_per_image = [box_raw[i].permute(1, 0).contiguous() for i in range(B)]
+            cls_per_image = [cls_raw[i].permute(1, 0).contiguous() for i in range(B)]
 
-    # compute (cx,cy,w,h) following Head.forward eval branch:
-    # a = anchors.unsqueeze(0) - a
-    # b = anchors.unsqueeze(0) + b
-    # box = ((a + b) / 2, b - a) --> (cx,cy,w,h) but still in cell-units, multiply by stride to get pixels
-    a = anchors.unsqueeze(0) - a.permute(0, 2, 1)  # careful with dims: dfl_out is (B,4,N) where 4 -> chunk into 2 groups of 2
-    # However, dfl_out chunk produced shapes (B,2,N) as channels-first. We need to align dims:
-    # Let's recompute cleanly:
+            return boxes_per_image, cls_per_image, None
+        else:
+            # If it's a tensor but not in the compact eval form, try to adapt by transposing
+            # (for safety) into the expected list-of-scales format below.
+            # e.g., sometimes shape could be (B, no, N) -> we treat as single-scale list
+            if x.ndim == 3 and x.shape[1] == (4 * c + nc):
+                # convert to shape (B, no, N) -> keep as single element in list for downstream logic
+                head_outputs = [x]
+            else:
+                raise RuntimeError(f"Unexpected tensor shape for head_outputs: {x.shape}")
 
-    # Recompute properly: dfl_out shape = (B,4,N). We'll reinterpret as (B,2,2,N) -> two points (a and b) each with (2 coords)
-    dfl = dfl_out.view(B, 2, 2, -1)  # (B, 2(a/b), 2(x/y), N)
-    a = dfl[:, 0, :, :].permute(0, 2, 1)  # (B, N, 2)  (anchors - a)
-    b = dfl[:, 1, :, :].permute(0, 2, 1)  # (B, N, 2)
+    # --- At this point, head_outputs should be a list/tuple of per-scale feature maps ---
+    if isinstance(head_outputs, (list, tuple)):
+        B = head_outputs[0].shape[0]
+        no = head_outputs[0].shape[1]
+        device = head_outputs[0].device
 
-    anchors_xy = anchors.unsqueeze(0)  # (1, N, 2)
-    a = anchors_xy - a  # (B, N, 2)
-    b = anchors_xy + b  # (B, N, 2)
+        # flatten per-scale and concat along cell dimension
+        x = torch.cat([o.view(B, no, -1) for o in head_outputs], dim=2)  # (B, no, total_cells)
 
-    cxcy = (a + b) / 2.0  # (B, N, 2)
-    wh = (b - a)  # (B, N, 2)
+        # safety: ensure channels axis equals expected (4*c + nc)
+        expected_channels = 4 * c + nc
+        if x.shape[1] != expected_channels:
+            # If something odd happened, try to reshape to expected channels
+            try:
+                x = x.view(B, expected_channels, -1)
+            except Exception:
+                raise RuntimeError(f"Unexpected concatenated tensor shape {x.shape}; expected channels {expected_channels}")
 
-    # multiply by strides to get pixel coords
-    strides_xy = strides.unsqueeze(0)  # (1, N, 1)
-    cxcy = cxcy * strides_xy
-    wh = wh * strides_xy
+        # split and DFL conversion like Head.forward() eval branch
+        box_raw, cls_raw = x.split(split_size=(4 * c, nc), dim=1)  # shapes (B,4c,N), (B,nc,N)
 
-    # Build boxes and class scores per image
-    boxes_per_image = []
-    cls_per_image = []
-    cls_scores = cls_raw.sigmoid().permute(0, 2, 1)  # (B, N, nc)
-    boxes_cxcywh = torch.cat([cxcy, wh], dim=2)  # (B, N, 4)
+        # DFL conversion (head_module.dfl maps (B,4*c,N) -> (B,4,N))
+        dfl_out = head_module.dfl(box_raw)  # (B,4,N)
+        # interpret dfl_out as two points a,b per cell
+        dfl = dfl_out.view(B, 2, 2, -1)  # (B, 2(a/b), 2(x/y), N)
+        a = dfl[:, 0, :, :].permute(0, 2, 1)  # (B, N, 2)
+        b = dfl[:, 1, :, :].permute(0, 2, 1)  # (B, N, 2)
 
-    # convert to desired shape lists
-    for i in range(B):
-        boxes_per_image.append(boxes_cxcywh[i].contiguous())  # (N,4) cx,cy,w,h
-        cls_per_image.append(cls_scores[i].contiguous())      # (N,nc)
+        # anchors and strides
+        anchors, strides = head_module.make_anchors(head_outputs, head_module.stride)
+        anchors = anchors.to(device)
+        strides = strides.to(device)
+        anchors_xy = anchors.unsqueeze(0)  # (1, N, 2)
 
-    return boxes_per_image, cls_per_image, strides.squeeze(1)  # strides shape (N,)
+        a = anchors_xy - a  # (B, N, 2)
+        b = anchors_xy + b  # (B, N, 2)
+        cxcy = (a + b) / 2.0
+        wh = (b - a)
 
+        # multiply by strides to get pixel coords
+        strides_xy = strides.unsqueeze(0)  # (1, N, 1)
+        cxcy = cxcy * strides_xy
+        wh = wh * strides_xy
+
+        boxes_cxcywh = torch.cat([cxcy, wh], dim=2)  # (B, N, 4)
+        cls_scores = cls_raw.sigmoid().permute(0, 2, 1)  # (B, N, nc)
+
+        boxes_per_image = [boxes_cxcywh[i].contiguous() for i in range(B)]
+        cls_per_image = [cls_scores[i].contiguous() for i in range(B)]
+
+        return boxes_per_image, cls_per_image, strides.squeeze(1)
+
+    # fallback
+    raise RuntimeError("decode_head_outputs_as_xywh got unsupported head_outputs type/shape.")
 # ---------------------------
 # 3) Convert bbox formats
 # ---------------------------
