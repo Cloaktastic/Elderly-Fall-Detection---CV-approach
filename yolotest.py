@@ -660,8 +660,8 @@ def decode_head_outputs_as_xywh(head_outputs, head_module):
         strides = strides.to(device)
         anchors_xy = anchors.unsqueeze(0)  # (1, N, 2)
 
-        a = anchors_xy - a  # (B, N, 2)
-        b = anchors_xy + b  # (B, N, 2)
+        a = anchors_xy - 0.5 + torch.sigmoid(a) * 1.0
+        b = anchors_xy + 0.5 + torch.sigmoid(b) * 1.0        
         cxcy = (a + b) / 2.0
         wh = (b - a)
 
@@ -671,7 +671,7 @@ def decode_head_outputs_as_xywh(head_outputs, head_module):
         wh = wh * strides_xy
 
         boxes_cxcywh = torch.cat([cxcy, wh], dim=2)  # (B, N, 4)
-        cls_scores = cls_raw.sigmoid().permute(0, 2, 1)  # (B, N, nc)
+        cls_scores = cls_raw.permute(0, 2, 1)  # (B, N, nc)
 
         boxes_per_image = [boxes_cxcywh[i].contiguous() for i in range(B)]
         cls_per_image = [cls_scores[i].contiguous() for i in range(B)]
@@ -713,7 +713,23 @@ def cxcywh_to_xyxy(boxes):
 # ---------------------------
 # 4) Match GT -> nearest predicted box (per image)
 # ---------------------------
-def match_gt_to_preds(boxes_pred_cxcywh, boxes_gt_cxcywh, top_k=1):
+def compute_iou_matrix(boxes1_xyxy, boxes2_xyxy):
+    """Compute IoU matrix between two sets of boxes (xyxy)."""
+    if boxes1_xyxy.numel() == 0 or boxes2_xyxy.numel() == 0:
+        return torch.zeros((boxes1_xyxy.size(0), boxes2_xyxy.size(0)))
+    a = boxes1_xyxy
+    b = boxes2_xyxy
+    inter_x1 = torch.max(a[:, None, 0], b[:, 0])
+    inter_y1 = torch.max(a[:, None, 1], b[:, 1])
+    inter_x2 = torch.min(a[:, None, 2], b[:, 2])
+    inter_y2 = torch.min(a[:, None, 3], b[:, 3])
+    inter = (inter_x2 - inter_x1).clamp(min=0) * (inter_y2 - inter_y1).clamp(min=0)
+    area_a = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
+    area_b = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    union = area_a[:, None] + area_b - inter
+    return inter / (union + 1e-9)
+
+def match_gt_to_preds(pred_boxes, gt_boxes, top_k=1):
 
     """
     boxes_pred_cxcywh: (Npred,4)
@@ -721,16 +737,20 @@ def match_gt_to_preds(boxes_pred_cxcywh, boxes_gt_cxcywh, top_k=1):
     returns:
       - matched_pred_indices: [Ng] indices into preds (long tensor)
     """
-    if boxes_gt_cxcywh.numel() == 0:
-        return torch.empty(0, dtype=torch.long, device=boxes_pred_cxcywh.device)
-    # compute center distances
-    pred_centers = boxes_pred_cxcywh[:, :2]  # (Npred,2)
-    gt_centers = boxes_gt_cxcywh[:, :2]      # (Ng,2)
-    # distances: (Ng, Npred)
-    dists = torch.cdist(gt_centers, pred_centers, p=2)  # (Ng, Npred)
-    # pick nearest for each gt
-    matched = torch.argmin(dists, dim=1)  # (Ng,)
-    return matched
+    if len(pred_boxes) == 0 or len(gt_boxes) == 0:
+        return []
+    
+    iou_mat = compute_iou_matrix(pred_boxes, gt_boxes)  # (N_pred, N_gt)
+    matches = []
+    for gi in range(iou_mat.shape[1]):  # for each GT
+        ious = iou_mat[:, gi]
+        best_pred = torch.argmax(ious).item()
+        if ious[best_pred] >= 0.4:
+            matches.append(best_pred)
+        else:
+            matches.append(-1)
+            
+    return matches
 
 class WIoULoss(nn.Module):
     def __init__(self, reduction='mean', version='v3'):
